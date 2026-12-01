@@ -50,6 +50,6 @@
 
     <ItemGroup>
 <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.145" />
-<PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1183" />
+<PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1184" />
     </ItemGroup>
 </Project>
