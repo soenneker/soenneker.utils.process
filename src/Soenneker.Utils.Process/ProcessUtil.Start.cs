@@ -6,7 +6,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -152,16 +151,7 @@ public sealed partial class ProcessUtil
             if (!process.Start())
                 throw new InvalidOperationException($"Failed to start process '{fileName}'.");
 
-            if (redirectOutput)
-            {
-                Task stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, cancellationToken);
-                Task stderrTask = process.StandardError.BaseStream.CopyToAsync(Stream.Null, cancellationToken);
-                completion = WaitForExitAndDrain(process, stdoutTask, stderrTask, cancellationToken);
-            }
-            else
-            {
-                completion = process.WaitForExitAsync(cancellationToken);
-            }
+            completion = redirectOutput ? DrainAndWait(process, cancellationToken) : process.WaitForExitAsync(cancellationToken);
 
             if (timeout.HasValue)
                 await completion.WaitAsync(timeout.Value, cancellationToken).NoSync();
@@ -201,7 +191,7 @@ public sealed partial class ProcessUtil
     private static async Task CaptureLinesAndWait(System.Diagnostics.Process process, List<string> lines, ILogger logger, bool log,
         CancellationToken cancellationToken)
     {
-        await foreach (ProcessOutputLine line in process.ReadAllLinesAsync(cancellationToken).ConfigureAwait(false))
+        await foreach (ProcessOutputLine line in ReadProcessLines(process, true, true, cancellationToken).ConfigureAwait(false))
         {
             lines.Add(line.StandardError ? string.Concat("ERROR: ", line.Content) : line.Content);
 
@@ -217,41 +207,9 @@ public sealed partial class ProcessUtil
         await process.WaitForExitAsync(cancellationToken).NoSync();
     }
 
-    private static async Task WaitForExitAndDrain(System.Diagnostics.Process process, Task stdoutTask, Task stderrTask,
-        CancellationToken cancellationToken)
-    {
-        Exception? error = null;
-
-        try
-        {
-            await process.WaitForExitAsync(cancellationToken).NoSync();
-        }
-        catch (Exception ex)
-        {
-            error = ex;
-        }
-
-        try
-        {
-            await stdoutTask.NoSync();
-        }
-        catch (Exception ex)
-        {
-            error ??= ex;
-        }
-
-        try
-        {
-            await stderrTask.NoSync();
-        }
-        catch (Exception ex)
-        {
-            error ??= ex;
-        }
-
-        if (error is not null)
-            ExceptionDispatchInfo.Capture(error).Throw();
-    }
+    private static Task DrainAndWait(System.Diagnostics.Process process, CancellationToken token) =>
+        Task.WhenAll(process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, 16384, token),
+            process.StandardError.BaseStream.CopyToAsync(Stream.Null, 16384, token), process.WaitForExitAsync(token));
 
     private static async Task ObserveCompletion(Task completion)
     {
@@ -261,7 +219,7 @@ public sealed partial class ProcessUtil
         }
         catch
         {
-            // The original timeout is the actionable failure.
+            // Preserve the original exception or early disposal.
         }
     }
 

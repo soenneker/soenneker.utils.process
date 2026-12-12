@@ -2,7 +2,6 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,7 +38,6 @@ public sealed partial class ProcessUtil
 
         using var process = new System.Diagnostics.Process();
         process.StartInfo = psi;
-        process.EnableRaisingEvents = true;
 
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start process \"{fileName}\".");
@@ -77,23 +75,60 @@ public sealed partial class ProcessUtil
         }
     }
 
-    private static IAsyncEnumerable<ProcessOutputLine> ReadProcessLines(System.Diagnostics.Process process, bool redirectOutput,
-        bool redirectError, CancellationToken cancellationToken)
-    {
-        // The .NET multiplexing API requires both streams to be redirected.
-        return redirectOutput && redirectError
-            ? process.ReadAllLinesAsync(cancellationToken)
-            : ReadSingleProcessStream(process, redirectOutput, redirectError, cancellationToken);
-    }
-
-    private static async IAsyncEnumerable<ProcessOutputLine> ReadSingleProcessStream(System.Diagnostics.Process process, bool redirectOutput,
+    private static async IAsyncEnumerable<ProcessOutputLine> ReadProcessLines(System.Diagnostics.Process process, bool redirectOutput,
         bool redirectError, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         if (!redirectOutput && !redirectError)
             yield break;
 
-        StreamReader reader = redirectOutput ? process.StandardOutput : process.StandardError;
-        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
-            yield return new ProcessOutputLine(line, standardError: redirectError);
+        // At most one pending read per pipe. Alternate ready buffers so neither pipe can starve.
+        using var stdout = redirectOutput ? new ProcessLineReader(process.StandardOutput) : null;
+        using var stderr = redirectError ? new ProcessLineReader(process.StandardError) : null;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<int>? output = null;
+        Task<int>? error = null;
+        bool preferError = false;
+
+        try
+        {
+            output = stdout?.Read(stop.Token);
+            error = stderr?.Read(stop.Token);
+            while (output is not null || error is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (output is { IsCompleted: false } && error is { IsCompleted: false })
+                    await Task.WhenAny(output, error).ConfigureAwait(false);
+
+                bool isError = output is null || (error is { IsCompleted: true } && (preferError || !output.IsCompleted));
+                ProcessLineReader reader = (isError ? stderr : stdout)!;
+                int count = await (isError ? error : output)!.ConfigureAwait(false);
+                reader.SetCount(count);
+                while (reader.NextLine() is { } line)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return new ProcessOutputLine(line, standardError: isError);
+                }
+
+                Task<int>? next = count == 0 ? null : reader.Read(stop.Token);
+                if (isError)
+                    error = next;
+                else
+                    output = next;
+                preferError = !isError;
+            }
+        }
+        finally
+        {
+            if (output is not null || error is not null)
+            {
+                // Early disposal must not return a buffer while a read still owns it.
+                TryKillProcessTree(process);
+                await stop.CancelAsync().ConfigureAwait(false);
+                if (output is not null)
+                    await ObserveCompletion(output).ConfigureAwait(false);
+                if (error is not null)
+                    await ObserveCompletion(error).ConfigureAwait(false);
+            }
+        }
     }
 }

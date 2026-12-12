@@ -28,18 +28,26 @@ public sealed partial class ProcessUtil : IProcessUtil
     {
         try
         {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(command))
+                return false;
+
             if (_isWindows)
             {
-                await StartAndGetOutput("where", command, "", timeout: TimeSpan.FromSeconds(2), cancellationToken: ct)
-                    .NoSync();
-            }
-            else
-            {
-                await StartAndGetOutput("/usr/bin/env", $"bash -lc \"command -v {command}\"", "", timeout: TimeSpan.FromSeconds(2), cancellationToken: ct)
-                    .NoSync();
+                if (command.AsSpan().IndexOfAny("\\/:*?\"; \0".AsSpan()) < 0 && WindowsCommandSearch.Find(command, ct) is bool found)
+                    return found;
+
+                return await Probe(CreateCaptureInfo("where.exe", command), TimeSpan.FromSeconds(2), ct).NoSync();
             }
 
-            return true;
+            // Preserve login-shell resolution and pass the name as data.
+            ProcessStartInfo info = CreateCaptureInfo("/usr/bin/env", "");
+            info.ArgumentList.Add("bash");
+            info.ArgumentList.Add("-lc");
+            info.ArgumentList.Add("command -v -- \"$1\"");
+            info.ArgumentList.Add("bash");
+            info.ArgumentList.Add(command);
+            return await Probe(info, TimeSpan.FromSeconds(2), ct).NoSync();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -54,18 +62,11 @@ public sealed partial class ProcessUtil : IProcessUtil
     public async ValueTask<bool> CommandExistsAndRuns(string command, string versionArgs = "--version", TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        // 1) fast path: does it exist on PATH?
-        if (!await CommandExists(command, cancellationToken)
-                .NoSync())
-            return false;
-
-        // 2) can it actually run and exit?
         try
         {
-            _ = await StartAndGetOutput(command, versionArgs, "", timeout ?? TimeSpan.FromSeconds(3), cancellationToken)
-                .NoSync();
-
-            return true;
+            cancellationToken.ThrowIfCancellationRequested();
+            // Starting the executable already performs command resolution.
+            return await Probe(CreateCaptureInfo(command, versionArgs), timeout ?? TimeSpan.FromSeconds(3), cancellationToken).NoSync();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -77,82 +78,93 @@ public sealed partial class ProcessUtil : IProcessUtil
         }
     }
 
-    public async ValueTask<string> StartAndGetOutput(string fileName = "", string arguments = "", string workingDirectory = "", TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default)
+    private static async ValueTask<bool> Probe(ProcessStartInfo info, TimeSpan timeout, CancellationToken token)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        _logger.LogInformation("🟢 Starting: {file} {args} (in {cwd})", fileName, arguments, workingDirectory);
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = fileName,
-            Arguments = arguments,
-            WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? Environment.CurrentDirectory : workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            RedirectStandardInput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8
-        };
-
-        using var process = new System.Diagnostics.Process();
-        process.StartInfo = psi;
-
+        using var process = new System.Diagnostics.Process { StartInfo = info };
         if (!process.Start())
-            throw new InvalidOperationException($"Failed to start '{fileName}'.");
+            return false;
 
-        // Prevent interactive tools from waiting on stdin
+        CloseInput(process);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task completion = DrainAndWait(process, cancellation.Token);
+        await AwaitCapture(process, completion, timeout, cancellation, token).NoSync();
+        return process.ExitCode == 0;
+    }
+
+    private static ProcessStartInfo CreateCaptureInfo(string fileName, string arguments, string workingDirectory = "") => new()
+    {
+        FileName = fileName,
+        Arguments = arguments,
+        WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? string.Empty : workingDirectory,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        RedirectStandardInput = true,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        StandardOutputEncoding = Encoding.UTF8,
+        StandardErrorEncoding = Encoding.UTF8
+    };
+
+    private static void CloseInput(System.Diagnostics.Process process)
+    {
         try
         {
             process.StandardInput.Close();
         }
-        catch
+        catch (IOException)
         {
+            // The child may have already closed its end of the pipe.
         }
+    }
 
-        using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task<(byte[] StandardOutput, byte[] StandardError)> outputTask = process.ReadAllBytesAsync(readCancellation.Token);
-        Task completion = Task.WhenAll(process.WaitForExitAsync(readCancellation.Token), outputTask);
+    public async ValueTask<string> StartAndGetOutput(string fileName = "", string arguments = "", string workingDirectory = "", TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LogStarting(_logger, fileName, arguments, workingDirectory);
 
-        try
-        {
-            if (timeout.HasValue)
-                await completion.WaitAsync(timeout.Value, cancellationToken).NoSync();
-            else
-                await completion.NoSync();
-        }
-        catch (TimeoutException)
-        {
-            TryKillProcessTree(process);
-            await readCancellation.CancelAsync().NoSync();
-            await ObserveCompletion(completion).NoSync();
-            throw new TimeoutException($"Process '{fileName}' did not exit within {timeout!.Value.TotalMilliseconds} ms.");
-        }
-        catch (OperationCanceledException)
-        {
-            TryKillProcessTree(process);
-            await ObserveCompletion(completion).NoSync();
-            cancellationToken.ThrowIfCancellationRequested();
-            throw;
-        }
+        using var process = new System.Diagnostics.Process { StartInfo = CreateCaptureInfo(fileName, arguments, workingDirectory) };
+        if (!process.Start())
+            throw new InvalidOperationException($"Failed to start '{fileName}'.");
 
-        (byte[] standardOutput, byte[] standardError) = await outputTask.NoSync();
+        CloseInput(process);
+        using var stdout = new ProcessOutputBuffer();
+        using var stderr = new ProcessOutputBuffer();
+        using var cancellation = timeout.HasValue ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        CancellationToken token = cancellation?.Token ?? cancellationToken;
+        Task completion = Task.WhenAll(stdout.Read(process.StandardOutput.BaseStream, token), stderr.Read(process.StandardError.BaseStream, token),
+            process.WaitForExitAsync(token));
+        await AwaitCapture(process, completion, timeout, cancellation, cancellationToken).NoSync();
 
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"'{fileName} {arguments}' exited with {process.ExitCode}" +
-                                                (standardError.Length > 0 ? Environment.NewLine + DecodeProcessOutput(standardError) : string.Empty));
+                                                (stderr.Length > 0 ? Environment.NewLine + stderr.Decode() : string.Empty));
 
-        return DecodeProcessOutput(standardOutput);
+        return stdout.Decode();
     }
 
-    private static string DecodeProcessOutput(byte[] bytes)
+    private static async Task AwaitCapture(System.Diagnostics.Process process, Task completion, TimeSpan? timeout,
+        CancellationTokenSource? cancellation, CancellationToken token)
     {
-        // ReadAllTextAsync decodes with the configured encoding without detecting a BOM.
-        // Retain the previous StreamReader behavior for UTF-8/UTF-16/UTF-32 output.
-        using var reader = new StreamReader(new ReadOnlyMemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        return reader.ReadToEnd();
+        try
+        {
+            if (timeout.HasValue)
+                await completion.WaitAsync(timeout.Value, token).NoSync();
+            else
+                await completion.NoSync();
+        }
+        catch (Exception ex)
+        {
+            TryKillProcessTree(process);
+            if (cancellation is not null)
+                await cancellation.CancelAsync().NoSync();
+            // Both readers must finish before their pooled buffers can be returned.
+            await ObserveCompletion(completion).NoSync();
+            token.ThrowIfCancellationRequested();
+            if (ex is TimeoutException && timeout.HasValue)
+                throw new TimeoutException($"Process '{process.StartInfo.FileName}' did not exit within {timeout.Value.TotalMilliseconds} ms.");
+            throw;
+        }
     }
 
     public ValueTask<List<string>> StartIfNotRunning(string name, string? directory = null, string? arguments = null, bool admin = false,
@@ -184,7 +196,8 @@ public sealed partial class ProcessUtil : IProcessUtil
             return;
         }
 
-        _logger.LogDebug("Killing first of {Count} process(es) named '{Name}'", processes.Length, name);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Killing first of {Count} process(es) named '{Name}'", processes.Length, name);
         System.Diagnostics.Process? first = null;
 
         try
@@ -252,7 +265,8 @@ public sealed partial class ProcessUtil : IProcessUtil
     {
         try
         {
-            _logger.LogInformation("Killing process '{Name}' (PID {Id})...", process.ProcessName, process.Id);
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation("Killing process '{Name}' (PID {Id})...", process.ProcessName, process.Id);
             process.Kill(entireProcessTree: false);
         }
         catch (InvalidOperationException)
@@ -276,10 +290,7 @@ public sealed partial class ProcessUtil : IProcessUtil
             processes[i]
                 .Dispose();
 
-        if (_logger.IsEnabled(LogLevel.Information))
-        {
-            _logger.LogInformation("{Name} is {State}", name, running ? "running" : "not running");
-        }
+        LogRunning(_logger, name, running ? "running" : "not running");
 
         return running;
     }
@@ -287,7 +298,7 @@ public sealed partial class ProcessUtil : IProcessUtil
     public async ValueTask BashRun(string command, string workingDir, Dictionary<string, string>? environmentalVars = null,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("🟢 Running command: {command} (in {cwd})", command, workingDir);
+        LogBash(_logger, command, workingDir);
 
         var startInfo = new ProcessStartInfo
         {
@@ -315,15 +326,20 @@ public sealed partial class ProcessUtil : IProcessUtil
             if (!proc.Start())
                 throw new InvalidOperationException("Failed to start bash process.");
 
-            await foreach (ProcessOutputLine line in proc.ReadAllLinesAsync(cancellationToken).ConfigureAwait(false))
+            if (!_logger.IsEnabled(LogLevel.Information) && !_logger.IsEnabled(LogLevel.Warning))
+                await DrainAndWait(proc, cancellationToken).NoSync();
+            else
             {
-                if (line.StandardError)
-                    LogStandardError(_logger, line.Content);
-                else
-                    LogStandardOutput(_logger, line.Content);
-            }
+                await foreach (ProcessOutputLine line in ReadProcessLines(proc, true, true, cancellationToken).ConfigureAwait(false))
+                {
+                    if (line.StandardError)
+                        LogStandardError(_logger, line.Content);
+                    else
+                        LogStandardOutput(_logger, line.Content);
+                }
 
-            await proc.WaitForExitAsync(cancellationToken).NoSync();
+                await proc.WaitForExitAsync(cancellationToken).NoSync();
+            }
 
             if (proc.ExitCode != 0)
                 throw new InvalidOperationException($"Run failed with exit code {proc.ExitCode} for command: {command}");
@@ -337,7 +353,7 @@ public sealed partial class ProcessUtil : IProcessUtil
     public async ValueTask CmdRun(string command, string workingDirectory, Dictionary<string, string>? environmentalVars = null,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("🔧 Running CMD command: {Command} (in {Cwd})", command, workingDirectory);
+        LogCmd(_logger, command, workingDirectory);
 
         var startInfo = new ProcessStartInfo
         {
@@ -366,15 +382,20 @@ public sealed partial class ProcessUtil : IProcessUtil
             if (!proc.Start())
                 throw new InvalidOperationException("Failed to start cmd.exe");
 
-            await foreach (ProcessOutputLine line in proc.ReadAllLinesAsync(cancellationToken).ConfigureAwait(false))
+            if (!_logger.IsEnabled(LogLevel.Information) && !_logger.IsEnabled(LogLevel.Error))
+                await DrainAndWait(proc, cancellationToken).NoSync();
+            else
             {
-                if (line.StandardError)
-                    LogErrorLine(_logger, line.Content);
-                else
-                    LogInformationLine(_logger, line.Content);
-            }
+                await foreach (ProcessOutputLine line in ReadProcessLines(proc, true, true, cancellationToken).ConfigureAwait(false))
+                {
+                    if (line.StandardError)
+                        LogErrorLine(_logger, line.Content);
+                    else
+                        LogInformationLine(_logger, line.Content);
+                }
 
-            await proc.WaitForExitAsync(cancellationToken).NoSync();
+                await proc.WaitForExitAsync(cancellationToken).NoSync();
+            }
 
             if (proc.ExitCode != 0)
                 throw new InvalidOperationException($"CMD '{command}' exited with code {proc.ExitCode}.");

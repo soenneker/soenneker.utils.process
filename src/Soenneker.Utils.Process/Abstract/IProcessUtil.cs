@@ -117,7 +117,7 @@ public partial interface IProcessUtil
     /// <param name="workingDirectory">The process working directory, or null to inherit it.</param>
     /// <param name="timeout">The maximum allowed execution time.</param>
     /// <param name="cancellationToken">Signals that the operation should stop.</param>
-    /// <returns>Captured standard output and error.</returns>
+    /// <returns>Standard output. On failure, standard error is included in the exception message.</returns>
     ValueTask<string> StartAndGetOutput(string fileName = "", string arguments = "", string workingDirectory = "", TimeSpan? timeout = null,
         CancellationToken cancellationToken = default);
 

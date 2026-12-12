@@ -4,60 +4,14 @@ using Soenneker.Utils.Process.Dtos;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Soenneker.Utils.Process;
 
-/// <summary>
-/// Represents the process util.
-/// </summary>
 public sealed partial class ProcessUtil
 {
-    private static readonly ConditionalWeakTable<System.Diagnostics.Process, DetachedProcessState> s_detachedStates = new();
-
-    private static void DetachedStdoutHandler(object? sender, DataReceivedEventArgs e)
-    {
-        if (e.Data is null)
-            return;
-
-        if (sender is not System.Diagnostics.Process process || !s_detachedStates.TryGetValue(process, out DetachedProcessState? state))
-            return;
-
-        try
-        {
-            state.OutputCallback?.Invoke(e.Data);
-        }
-        catch (Exception ex)
-        {
-            state.Logger.LogError(ex, "Detached process output callback failed");
-        }
-
-        if (state.Log && state.Logger.IsEnabled(LogLevel.Information))
-            LogInformationData(state.Logger, e.Data);
-    }
-
-    private static void DetachedStderrHandler(object? sender, DataReceivedEventArgs e)
-    {
-        if (e.Data is null)
-            return;
-
-        if (sender is not System.Diagnostics.Process process || !s_detachedStates.TryGetValue(process, out DetachedProcessState? state))
-            return;
-
-        try
-        {
-            state.ErrorCallback?.Invoke(e.Data);
-        }
-        catch (Exception ex)
-        {
-            state.Logger.LogError(ex, "Detached process error callback failed");
-        }
-
-        if (state.Log && state.Logger.IsEnabled(LogLevel.Error))
-            LogErrorData(state.Logger, e.Data);
-    }
+    private static readonly System.Text.UTF8Encoding s_inputEncoding = new(false);
 
     public ValueTask<System.Diagnostics.Process?> StartDetached(ProcessStartDto dto, CancellationToken cancellationToken = default)
     {
@@ -80,7 +34,7 @@ public sealed partial class ProcessUtil
         };
 
         if (dto.RedirectStandardInput)
-            psi.StandardInputEncoding = new System.Text.UTF8Encoding(false);
+            psi.StandardInputEncoding = s_inputEncoding;
         if (dto.ArgumentList is not null)
             foreach (string argument in dto.ArgumentList)
                 psi.ArgumentList.Add(argument);
@@ -105,18 +59,14 @@ public sealed partial class ProcessUtil
             EnableRaisingEvents = true
         };
 
-        bool trackState = psi.RedirectStandardOutput || psi.RedirectStandardError || cancellationToken.CanBeCanceled;
-
-        if (trackState)
+        DetachedProcessState? handlers = null;
+        if ((psi.RedirectStandardOutput || psi.RedirectStandardError) && (dto.Log || dto.OutputCallback is not null || dto.ErrorCallback is not null))
         {
-            var state = new DetachedProcessState(_logger, dto.Log, dto.OutputCallback, dto.ErrorCallback);
-            s_detachedStates.Add(process, state);
-
+            handlers = new DetachedProcessState(_logger, dto.Log, dto.OutputCallback, dto.ErrorCallback);
             if (psi.RedirectStandardOutput)
-                process.OutputDataReceived += DetachedStdoutHandler;
-
+                process.OutputDataReceived += handlers.OnOutput;
             if (psi.RedirectStandardError)
-                process.ErrorDataReceived += DetachedStderrHandler;
+                process.ErrorDataReceived += handlers.OnError;
         }
 
         try
@@ -126,14 +76,13 @@ public sealed partial class ProcessUtil
                 if (dto.Log && _logger.IsEnabled(LogLevel.Error))
                     _logger.LogError("Failed to start process '{FileName}' with arguments '{Arguments}'", dto.FileName, psi.Arguments);
 
-                CleanupDetached(process, psi);
                 process.Dispose();
                 return ValueTask.FromResult<System.Diagnostics.Process?>(null);
             }
 
             if (dto.Log && _logger.IsEnabled(LogLevel.Information))
             {
-                _logger.LogInformation("Started process '{FileName}' with arguments '{Arguments}' (PID {Pid})", dto.FileName, psi.Arguments, process.Id);
+                LogStarted(_logger, dto.FileName, psi.Arguments, process.Id);
             }
 
             if (psi.RedirectStandardOutput)
@@ -155,12 +104,12 @@ public sealed partial class ProcessUtil
 
             // Exited can fire before redirected output reaches EOF, or even before a handler is attached.
             // WaitForExitAsync handles both cases and lets callers await complete callback delivery.
-            _ = CleanupDetachedAfterExit(process, psi, registration);
+            if (handlers is not null || cancellationToken.CanBeCanceled)
+                _ = CleanupDetachedAfterExit(process, handlers, registration);
             return ValueTask.FromResult<System.Diagnostics.Process?>(process);
         }
         catch (Exception ex)
         {
-            CleanupDetached(process, psi);
             process.Dispose();
 
             if (dto.Log && _logger.IsEnabled(LogLevel.Error))
@@ -170,7 +119,7 @@ public sealed partial class ProcessUtil
         }
     }
 
-    private static async Task CleanupDetachedAfterExit(System.Diagnostics.Process process, ProcessStartInfo psi,
+    private static async Task CleanupDetachedAfterExit(System.Diagnostics.Process process, DetachedProcessState? handlers,
         CancellationTokenRegistration registration)
     {
         try
@@ -184,38 +133,11 @@ public sealed partial class ProcessUtil
         finally
         {
             registration.Dispose();
-            CleanupDetached(process, psi);
-        }
-    }
-
-    private static void CleanupDetached(System.Diagnostics.Process process, ProcessStartInfo psi)
-    {
-        if (psi.RedirectStandardOutput)
-        {
-            process.OutputDataReceived -= DetachedStdoutHandler;
-
-            try
+            if (handlers is not null)
             {
-                process.CancelOutputRead();
-            }
-            catch (InvalidOperationException)
-            {
+                process.OutputDataReceived -= handlers.OnOutput;
+                process.ErrorDataReceived -= handlers.OnError;
             }
         }
-
-        if (psi.RedirectStandardError)
-        {
-            process.ErrorDataReceived -= DetachedStderrHandler;
-
-            try
-            {
-                process.CancelErrorRead();
-            }
-            catch (InvalidOperationException)
-            {
-            }
-        }
-
-        s_detachedStates.Remove(process);
     }
 }

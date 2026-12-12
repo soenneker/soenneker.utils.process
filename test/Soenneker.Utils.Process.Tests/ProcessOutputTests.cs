@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
@@ -164,6 +165,96 @@ public sealed class ProcessOutputTests : HostedUnitTest
         await Assert.ThrowsAsync<OperationCanceledException>(() => OperatingSystem.IsWindows()
             ? _util.CmdRun("ping -n 30 127.0.0.1 >nul", Environment.CurrentDirectory, cancellationToken: cancellation.Token).AsTask()
             : _util.BashRun("sleep 30", Environment.CurrentDirectory, cancellationToken: cancellation.Token).AsTask());
+    }
+
+    [Test]
+    public async Task Lines_PreserveSplitDelimitersAndUnterminatedOutput(CancellationToken cancellationToken)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            string first = new('x', 4095);
+            string last = new('y', 20000);
+            await File.WriteAllTextAsync(path, $"{first}\r\n\r\nsecond\rthird\n{last}", cancellationToken);
+            (string command, string arguments) = OperatingSystem.IsWindows()
+                ? ("cmd.exe", $"/d /c type \"{path}\"")
+                : ("/bin/cat", $"\"{path}\"");
+
+            List<string> lines = await _util.Start(command, arguments: arguments, log: false, cancellationToken: cancellationToken);
+            lines.Should().Equal(first, "", "second", "third", last);
+            var streamed = new List<string>();
+            await foreach (string line in _util.StreamLines(command, arguments: arguments, redirectError: false, cancellationToken: cancellationToken))
+                streamed.Add(line);
+            streamed.Should().Equal(lines);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async Task Lines_DrainBothPipesAndKeepPerStreamOrder(CancellationToken cancellationToken)
+    {
+        (string command, string arguments) = Shell(
+            "for /L %i in (1,1,3000) do @(echo out%i&echo err%i>&2)",
+            "i=1; while [ $i -le 3000 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done");
+        List<string> lines = await _util.Start(command, arguments: arguments, log: false, timeout: TimeSpan.FromSeconds(15),
+            cancellationToken: cancellationToken);
+        int output = 0;
+        int errors = 0;
+        foreach (string line in lines)
+        {
+            if (line.StartsWith("ERROR: ", StringComparison.Ordinal))
+                line.Should().Be($"ERROR: err{++errors}");
+            else
+                line.Should().Be($"out{++output}");
+        }
+
+        output.Should().Be(3000);
+        errors.Should().Be(3000);
+    }
+
+    [Test]
+    public async Task Probes_CheckAvailabilityAndExitCode(CancellationToken cancellationToken)
+    {
+        string name = OperatingSystem.IsWindows() ? "cmd" : "sh";
+        (string command, string success) = Shell("exit /b 0", "exit 0");
+        (_, string failure) = Shell("exit /b 7", "exit 7");
+        (await _util.CommandExists(name, cancellationToken)).Should().BeTrue();
+        (await _util.CommandExists("soenneker_missing_" + Guid.NewGuid().ToString("N"), cancellationToken)).Should().BeFalse();
+        (await _util.CommandExistsAndRuns(command, success, cancellationToken: cancellationToken)).Should().BeTrue();
+        (await _util.CommandExistsAndRuns(command, failure, cancellationToken: cancellationToken)).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task WindowsProbe_ObservesCurrentDirectoryChanges(CancellationToken cancellationToken)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        string name = "probe_" + Guid.NewGuid().ToString("N");
+        string path = Path.GetFullPath(name + ".cmd");
+        try
+        {
+            await File.WriteAllTextAsync(path, "@exit /b 0", cancellationToken);
+            (await _util.CommandExists(name, cancellationToken)).Should().BeTrue();
+            (await _util.CommandExists(name + ".cmd", cancellationToken)).Should().BeTrue();
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        (await _util.CommandExists(name, cancellationToken)).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Probes_PropagateCancellation()
+    {
+        var token = new CancellationToken(true);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => _util.CommandExists("cmd", token).AsTask());
+        await Assert.ThrowsAsync<OperationCanceledException>(() => _util.CommandExistsAndRuns("cmd", cancellationToken: token).AsTask());
     }
 
     private static (string Command, string Arguments) Shell(string windows, string unix) => OperatingSystem.IsWindows()
