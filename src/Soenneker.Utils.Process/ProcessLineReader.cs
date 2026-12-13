@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 
 namespace Soenneker.Utils.Process;
 
-internal sealed class ProcessLineReader(StreamReader reader) : IDisposable
+internal sealed class ProcessLineReader(StreamReader reader, string? prefix = null) : IDisposable
 {
     private readonly char[] _buffer = ArrayPool<char>.Shared.Rent(4096);
     private StringBuilder? _partial;
@@ -40,7 +40,12 @@ internal sealed class ProcessLineReader(StreamReader reader) : IDisposable
         if (end < 0)
         {
             if (!remaining.IsEmpty)
-                (_partial ??= new StringBuilder()).Append(remaining);
+            {
+                _partial ??= new StringBuilder(remaining.Length + (prefix?.Length ?? 0));
+                if (_partial.Length == 0)
+                    _partial.Append(prefix);
+                _partial.Append(remaining);
+            }
             _position = _count;
             return null;
         }
@@ -53,7 +58,7 @@ internal sealed class ProcessLineReader(StreamReader reader) : IDisposable
     private string FinishLine(ReadOnlySpan<char> tail)
     {
         if (_partial is not { Length: > 0 })
-            return tail.ToString();
+            return prefix is null ? tail.ToString() : string.Concat(prefix.AsSpan(), tail);
 
         string line = _partial.Append(tail).ToString();
         _partial.Clear();

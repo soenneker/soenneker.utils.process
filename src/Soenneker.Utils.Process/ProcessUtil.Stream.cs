@@ -48,9 +48,9 @@ public sealed partial class ProcessUtil
 
         try
         {
-            await foreach (ProcessOutputLine line in ReadProcessLines(process, redirectOutput, redirectError, cancellationToken).ConfigureAwait(false))
+            await foreach (ProcessOutputLine line in ReadProcessLines(process, redirectOutput, redirectError, cancellationToken, errorPrefix: "[stderr] ").ConfigureAwait(false))
             {
-                string payload = line.StandardError ? string.Concat("[stderr] ", line.Content) : line.Content;
+                string payload = line.Content;
                 if (logger is not null)
                 {
                     if (line.StandardError)
@@ -76,15 +76,15 @@ public sealed partial class ProcessUtil
     }
 
     private static async IAsyncEnumerable<ProcessOutputLine> ReadProcessLines(System.Diagnostics.Process process, bool redirectOutput,
-        bool redirectError, [EnumeratorCancellation] CancellationToken cancellationToken)
+        bool redirectError, [EnumeratorCancellation] CancellationToken cancellationToken, string? errorPrefix = null)
     {
         if (!redirectOutput && !redirectError)
             yield break;
 
         // At most one pending read per pipe. Alternate ready buffers so neither pipe can starve.
         using var stdout = redirectOutput ? new ProcessLineReader(process.StandardOutput) : null;
-        using var stderr = redirectError ? new ProcessLineReader(process.StandardError) : null;
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var stderr = redirectError ? new ProcessLineReader(process.StandardError, errorPrefix) : null;
+        using var stop = cancellationToken.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : new CancellationTokenSource();
         Task<int>? output = null;
         Task<int>? error = null;
         bool preferError = false;
