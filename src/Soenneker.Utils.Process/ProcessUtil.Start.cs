@@ -191,9 +191,11 @@ public sealed partial class ProcessUtil
     private static async Task CaptureLinesAndWait(System.Diagnostics.Process process, List<string> lines, ILogger logger, bool log,
         CancellationToken cancellationToken)
     {
-        await foreach (ProcessOutputLine line in ReadProcessLines(process, true, true, cancellationToken).ConfigureAwait(false))
+        // When logging is off the caller only needs the prefixed line.
+        string? prefix = log ? null : "ERROR: ";
+        await foreach (ProcessOutputLine line in ReadProcessLines(process, true, true, cancellationToken, prefix).ConfigureAwait(false))
         {
-            lines.Add(line.StandardError ? string.Concat("ERROR: ", line.Content) : line.Content);
+            lines.Add(log && line.StandardError ? string.Concat("ERROR: ", line.Content) : line.Content);
 
             if (log)
             {
