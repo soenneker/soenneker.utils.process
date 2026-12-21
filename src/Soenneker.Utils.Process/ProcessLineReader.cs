@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -10,7 +9,8 @@ namespace Soenneker.Utils.Process;
 internal sealed class ProcessLineReader(StreamReader reader, string? prefix = null) : IDisposable
 {
     private readonly char[] _buffer = ArrayPool<char>.Shared.Rent(4096);
-    private StringBuilder? _partial;
+    private char[]? _partial;
+    private int _partialLength;
     private int _position;
     private int _count;
     private bool _afterCr;
@@ -26,7 +26,7 @@ internal sealed class ProcessLineReader(StreamReader reader, string? prefix = nu
     public string? NextLine()
     {
         if (_count == 0)
-            return _partial is { Length: > 0 } ? FinishLine(0, 0) : null;
+            return _partialLength != 0 ? FinishLine(0, 0) : null;
 
         if (_afterCr && _position < _count)
         {
@@ -41,10 +41,19 @@ internal sealed class ProcessLineReader(StreamReader reader, string? prefix = nu
         {
             if (!remaining.IsEmpty)
             {
-                _partial ??= new StringBuilder(remaining.Length + (prefix?.Length ?? 0));
-                if (_partial.Length == 0)
-                    _partial.Append(prefix);
-                _partial.Append(remaining);
+                int required = checked(_partialLength + remaining.Length);
+                if (_partial is null || required > _partial.Length)
+                {
+                    char[] larger = ArrayPool<char>.Shared.Rent(required);
+                    if (_partial is not null)
+                    {
+                        _partial.AsSpan(0, _partialLength).CopyTo(larger);
+                        ArrayPool<char>.Shared.Return(_partial, clearArray: true);
+                    }
+                    _partial = larger;
+                }
+                remaining.CopyTo(_partial.AsSpan(_partialLength));
+                _partialLength = required;
             }
             _position = _count;
             return null;
@@ -59,19 +68,18 @@ internal sealed class ProcessLineReader(StreamReader reader, string? prefix = nu
     private string FinishLine(int start, int length)
     {
         ReadOnlySpan<char> tail = _buffer.AsSpan(start, length);
-        if (_partial is not { Length: > 0 })
+        if (_partialLength == 0)
             return prefix is null ? tail.ToString() : string.Concat(prefix.AsSpan(), tail);
 
-        // Write the final segment directly into the result without growing the builder.
-        string line = string.Create(_partial.Length + length, (Partial: _partial, Tail: _buffer.AsMemory(start, length)), static (destination, state) =>
-        {
-            int count = state.Partial.Length;
-            state.Partial.CopyTo(0, destination, count);
-            state.Tail.Span.CopyTo(destination[count..]);
-        });
-        _partial.Clear();
+        string line = string.Concat(prefix.AsSpan(), _partial.AsSpan(0, _partialLength), tail);
+        _partialLength = 0;
         return line;
     }
 
-    public void Dispose() => ArrayPool<char>.Shared.Return(_buffer);
+    public void Dispose()
+    {
+        ArrayPool<char>.Shared.Return(_buffer);
+        if (_partial is not null)
+            ArrayPool<char>.Shared.Return(_partial, clearArray: true);
+    }
 }
