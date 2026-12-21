@@ -26,7 +26,7 @@ internal sealed class ProcessLineReader(StreamReader reader, string? prefix = nu
     public string? NextLine()
     {
         if (_count == 0)
-            return _partial is { Length: > 0 } ? FinishLine(default) : null;
+            return _partial is { Length: > 0 } ? FinishLine(0, 0) : null;
 
         if (_afterCr && _position < _count)
         {
@@ -51,16 +51,24 @@ internal sealed class ProcessLineReader(StreamReader reader, string? prefix = nu
         }
 
         _afterCr = remaining[end] == '\r';
+        int start = _position;
         _position += end + 1;
-        return FinishLine(remaining[..end]);
+        return FinishLine(start, end);
     }
 
-    private string FinishLine(ReadOnlySpan<char> tail)
+    private string FinishLine(int start, int length)
     {
+        ReadOnlySpan<char> tail = _buffer.AsSpan(start, length);
         if (_partial is not { Length: > 0 })
             return prefix is null ? tail.ToString() : string.Concat(prefix.AsSpan(), tail);
 
-        string line = _partial.Append(tail).ToString();
+        // Write the final segment directly into the result without growing the builder.
+        string line = string.Create(_partial.Length + length, (Partial: _partial, Tail: _buffer.AsMemory(start, length)), static (destination, state) =>
+        {
+            int count = state.Partial.Length;
+            state.Partial.CopyTo(0, destination, count);
+            state.Tail.Span.CopyTo(destination[count..]);
+        });
         _partial.Clear();
         return line;
     }
